@@ -50,7 +50,7 @@ Add an artist and Crate pulls their full list of releases from MusicBrainz. It c
 - **Smart source picking.** Folders that are incomplete, at too low a bitrate, or have a tracklist that doesn't match the album are rejected. Of the rest, Crate prefers your best format, a free upload slot and a fast connection. If a source fails or stalls, it moves to the next one automatically.
 - **Tidy library.** Finished albums are moved to `Artist/Album (Year)/`, with multi-disc albums kept in their `CD1`/`CD2` folders and the cover image included. You can change the folder layout.
 - **Keeps up to date.** Artists are re-checked every 24 hours for new releases. Albums that weren't found are retried later, waiting longer each time.
-- **Gentle on Soulseek.** Crate only searches while slskd is logged in, leaves a gap of at least 8 seconds between searches, and backs off if a search is rejected. **Clear slskd searches** tidies slskd's search list.
+- **Gentle on Soulseek.** Crate only searches while slskd is logged in, stays under the number of searches Soulseek's server tolerates, and backs off if a search is rejected. **Clear slskd searches** tidies slskd's search list.
 - **Duplicate scanner.** Finds albums you have more than once, either in separate folders or as FLAC and MP3 copies in one folder, and duplicate songs, like `Song (1).mp3` or the same track on an album and as a single. Remove any copy, keep one, or clean up everything in one click. Removed files go to a trash folder you can restore from.
 - **Accounts.** Sign-in with admins and users. Users can be allowed to follow artists and download albums, with a daily album limit, and everything else is admin-only.
 - **One-click updates.** Crate checks GitHub for new releases and shows what's new. Admins update from **Settings → Updates**: Crate backs up its database, swaps to the new version, and switches back automatically if it doesn't start properly.
@@ -383,16 +383,22 @@ Crate remembers each artist's folder name, so albums stored under a different sp
 
 ## How Crate picks a download
 
-Crate tries up to three searches, stopping at the first that finds a usable folder:
+Crate tries up to three searches, stopping at the first that finds a usable folder (names with accents get one more, without them: `Björk` and `Bjork` are different words to Soulseek):
 
 1. `Artist Album`, e.g. `Michael Jackson Thriller`.
 2. The album title alone, e.g. `Thriller`. Many folders don't name the artist. Some artists' names are also on Soulseek's list of excluded phrases, so any search that includes them comes back empty.
 3. The artist with a wildcard for each word's first letter, e.g. `*ichael *ackson Thriller`. This is a common Soulseek workaround for excluded names.
 
+If searches naming an artist found nothing for two of their albums while searches without the name did, Crate skips straight to the title for the rest.
+
+**How long a search takes.** Most replies arrive within seconds, so Crate stops a search once 60 people have replied, or once replies have dried up for 5 seconds. An album that wasn't found before gets the full `search_timeout` on its next try. The tracklist is fetched from MusicBrainz while the search runs.
+
+**What's searched first:** albums you clicked **Search now** or **Search again** on, then albums partway through their searches, then the rest.
+
 For each search result, files are grouped by user and folder. Multi-disc albums split into `CD1`/`CD2` folders count as one album. A folder is **rejected** if:
 
 - it has fewer audio files than the album has tracks, or far more than expected
-- the album title isn't in the folder name
+- the album title isn't in the folder name, **unless** the artist is in the path and at least 90% of the tracklist matches (5 or more tracks)
 - the artist isn't anywhere in the path, **unless** the filenames match at least 75% of the real tracklist (with 3 or more tracks). Those folders rank below ones that name the artist
 - the filenames don't match the real tracklist from MusicBrainz, which filters out a different album that happens to have the right track count
 - it isn't in one of your formats (default `flac,mp3`), or it's an MP3 below your minimum bitrate (default 256 kbps)
@@ -402,7 +408,7 @@ Folders that pass are ranked by format (in your order of preference), how well t
 
 **When things go wrong.** If files fail, Crate retries them once from the same user. If they fail again, or a download makes no progress for 30 minutes (including waiting in the user's queue), Crate cancels it and moves to the next-best source. When nothing usable turns up, or every source has failed, the album is marked **Not found**. The album shows what each search found, e.g. *"Michael Jackson Thriller": no results; "Thriller": 41 folders from 30 users (25 tracklist didn't match, 10 too few tracks)*. It's searched again after 24h, then 48h, and so on, up to once a week.
 
-**Being polite to Soulseek.** Crate only searches while slskd is logged in to Soulseek. If slskd disconnects, Crate pauses all searches and downloads, shows a banner, and resumes by itself when slskd reconnects. Searches are spaced at least 8 seconds apart. If slskd rejects a search, Crate pauses new searches for 5 minutes, doubling up to 30 if it keeps happening, and never retries in a tight loop.
+**Being polite to Soulseek.** Crate only searches while slskd is logged in to Soulseek. If slskd disconnects, Crate pauses all searches and downloads, shows a banner, and resumes by itself when slskd reconnects. Soulseek's server bans accounts for 30 minutes when they search too often, so Crate sends at most 30 searches in any 220 seconds, at least 2 seconds apart, and keeps count across restarts. If slskd rejects a search, Crate pauses new searches for 30 seconds, then for longer each time it keeps happening, up to 30 minutes.
 
 ### Finding the downloaded files
 
@@ -465,8 +471,8 @@ Every setting can be changed in the web UI. Settings can also be preset with env
 | `auto_download` | `true` | If `false`, missing albums wait for you to click Download. Artists added through **Import from library** use the choice made on that page instead. |
 | `preferred_formats` | `flac,mp3` | Best first; formats not listed are never downloaded |
 | `min_bitrate` | `256` | kbps, for lossy formats |
-| `search_timeout` | `45` | seconds |
-| `max_active_searches` | `2` | |
+| `search_timeout` | `45` | the longest a search may run, in seconds; most finish in about 10 |
+| `max_active_searches` | `2` | slskd runs 2 at a time; extra ones wait their turn |
 | `max_active_downloads` | `3` | albums downloading at once |
 | `stall_minutes` | `30` | |
 | `retry_hours` | `24` | |
@@ -475,7 +481,7 @@ Every setting can be changed in the web UI. Settings can also be preset with env
 | `recommendations` | `true` | the Discover page (asks ListenBrainz for similar artists) |
 | `lastfm_api_key` | | optional; blends Last.fm's similar artists into Discover |
 
-Process options (environment only): `CRATE_PORT` (`9325`), `CRATE_HOST` (`0.0.0.0`), `CRATE_DB` (`./data/crate.db`, `/data/crate.db` in Docker) and `CRATE_SEARCH_SPACING` (`8` seconds).
+Process options (environment only): `CRATE_PORT` (`9325`), `CRATE_HOST` (`0.0.0.0`), `CRATE_DB` (`./data/crate.db`, `/data/crate.db` in Docker) `CRATE_SEARCH_SPACING` (`2` seconds between two searches) and `CRATE_SEARCH_BUDGET` (`30` searches per 220 seconds; raising it risks a 30-minute ban from Soulseek).
 
 | Accounts and updates (environment) | |
 |---|---|
@@ -594,6 +600,9 @@ tests/
   test_import_files.py  finding downloaded files (slskd layouts, renames, permissions)
   test_search.py     search fallbacks and matching folders without the artist name
   test_recs.py       recommendations: ListenBrainz/Last.fm, ranking, add, not interested
+  test_engine.py     search speed and recovery, search limits, caching, library rescans
+  bench_search.py    time to find sources, against a simulated slskd
+  bench_app.py       page loads, matching, library scans
   bench_artists.py   Artists page speed with a big library (python3 tests/bench_artists.py 5000)
   fake_docker.py     in-memory Docker Engine API
 ```

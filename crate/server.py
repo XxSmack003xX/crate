@@ -1,11 +1,14 @@
 """HTTP API + static UI (stdlib http.server)."""
+import gzip
 import json
 import os
 import re
+import sys
 import threading
 import time
 import traceback
 import urllib.parse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .auth import COOKIE, PERM_LABEL, SESSION_SECONDS, AuthError
@@ -14,6 +17,7 @@ from .db import DEFAULTS, SECRET_KEYS, now_iso
 from .dupes import DupeError
 from . import __version__
 from .locate import Finder
+from .mb import Superseded
 from .slskd import Slskd, SlskdError
 from .updater import UpdateError
 
@@ -92,18 +96,25 @@ def _artist_rows(app, artist_id=None, followed=True, grid=False):
     return rows
 
 
+# What the pages show. Candidates, tracklists and file lists can be hundreds of KB per
+# page, so they stay in the database.
+ALBUM_COLS = ", ".join("al." + c for c in (
+    "id", "mbid", "artist_id", "title", "primary_type", "secondary_types", "release_date", "year", "track_count",
+    "status", "status_detail", "next_retry", "path", "skip_reason", "requested_by", "requested_at", "updated_at",
+    "dl_username", "dl_bytes", "dl_size", "priority")) + ", COALESCE(al.dl_files, '[]') != '[]' AS has_files"
+INTERNAL_COLS = {"candidates", "tracks", "tried_users", "dl_files", "search_notes", "has_files"}
+
+
 def _album_out(a):
-    a = dict(a)
-    for k in ("secondary_types", "tracks", "candidates", "tried_users", "dl_files"):
-        if k in a and a[k]:
-            try:
-                a[k] = json.loads(a[k])
-            except ValueError:
-                pass
-    if a.get("candidates"):
-        a["candidates"] = [{k: v for k, v in c.items() if k != "files"} for c in a["candidates"]]
-    a["can_reimport"] = bool(a.get("dl_files")) and a.get("status") in ("failed", "importing")
-    a.pop("dl_files", None)
+    """An album for the UI, from an ALBUM_COLS row or a whole one."""
+    has_files = a["has_files"] if "has_files" in a else bool(a.get("dl_files"))
+    a = {k: v for k, v in a.items() if k not in INTERNAL_COLS}
+    if a.get("secondary_types"):
+        try:
+            a["secondary_types"] = json.loads(a["secondary_types"])
+        except ValueError:
+            pass
+    a["can_reimport"] = bool(has_files) and a.get("status") in ("failed", "importing")
     a["progress"] = None
     if a.get("status") == "downloading" and a.get("dl_size"):
         a["progress"] = min(100, round((a.get("dl_bytes") or 0) * 100 / a["dl_size"], 1))
@@ -113,20 +124,26 @@ def _album_out(a):
 # ------------------------------------------------------------------ routes
 @route("GET", r"/api/status", access="user")
 def status(app, h, m, body):
-    counts = {r["status"]: r["n"] for r in app.db.q("SELECT status, COUNT(*) n FROM albums GROUP BY status")}
-    # "missing" only counts albums that are actually out (matches the Missing albums page)
-    counts["missing"] = app.db.one("SELECT COUNT(*) n FROM albums al WHERE al.status = 'missing' AND " + RELEASED,
-                                   (_today(),))["n"]
+    key = (app.db.version("albums", "artists"), _today())
+    if app.status_counts[0] != key:
+        counts = {r["status"]: r["n"] for r in app.db.q("SELECT status, COUNT(*) n FROM albums GROUP BY status")}
+        # "missing" only counts albums that are actually out (matches the Missing albums page)
+        counts["missing"] = app.db.one("SELECT COUNT(*) n FROM albums al WHERE al.status = 'missing' AND " + RELEASED,
+                                       (_today(),))["n"]
+        artists = app.db.one("SELECT COUNT(*) n FROM artists WHERE COALESCE(followed, 1) = 1")["n"]
+        app.status_counts = (key, counts, artists)
+    _, counts, artists = app.status_counts
     return {
         "configured": app.configured(),
         "slskd": app.slskd_status,
-        "worker_error": app.worker_error,
+        "worker_error": app.worker_error or app.search_error,
+        "search_state": app.search_state,
         "searches_paused": app.searches_paused(),
         "search_paused_min": (max(1, round((app.search_pause_until - time.monotonic()) / 60))
                               if app.search_pause_until > time.monotonic() else None),
         "last_tick": app.last_tick,
         "counts": counts,
-        "artists": app.db.one("SELECT COUNT(*) n FROM artists WHERE COALESCE(followed, 1) = 1")["n"],
+        "artists": artists,
         "version": __version__,
         "update": app.updater.banner() if h.me and h.me["role"] == "admin" else None,
     }
@@ -195,12 +212,24 @@ def test_settings(app, h, m, body):
     return out
 
 
+def _mb_search(h, fn, q):
+    """`page` identifies the browser tab, so its newer searches replace its older ones."""
+    page = (h.query.get("page") or [""])[0][:40]
+    try:
+        return fn(q, page=(h.me["id"], page) if page else None)
+    except Superseded:
+        raise HTTPError(409, "Replaced by a newer search")
+    except (OSError, ValueError, RuntimeError) as e:
+        print(f"[warn] MusicBrainz search failed: {e}", flush=True)
+        raise HTTPError(502, "MusicBrainz isn't answering right now. Try again in a moment.")
+
+
 @route("GET", r"/api/mb/artists", access="user")
 def mb_search(app, h, m, body):
     q = (h.query.get("q") or [""])[0].strip()
     if not q:
         return []
-    results = app.mb.search_artists(q)
+    results = _mb_search(h, app.mb.search_artists, q)
     have = {r["mbid"] for r in app.db.q("SELECT mbid FROM artists")}
     for r in results:
         r["added"] = r["mbid"] in have
@@ -295,7 +324,7 @@ def mb_album_search(app, h, m, body):
     q = (h.query.get("q") or [""])[0].strip()
     if not q:
         return []
-    results = app.mb.search_release_groups(q)
+    results = _mb_search(h, app.mb.search_release_groups, q)
     if results:
         marks = ",".join("?" * len(results))
         known = {r["mbid"]: r for r in app.db.q(
@@ -330,22 +359,22 @@ def request_album(app, h, m, body):
     return {"album": _album_out(album), "created": created, "remaining": app.auth.remaining_today(me)}
 
 
-@route("GET", r"/api/requests", access="user", cache=("artists", "albums"))
+@route("GET", r"/api/requests", access="user", cache=("artists", "albums", "albums_live"))
 def requests_list(app, h, m, body):
     """Albums fetched one-off, for artists you don't follow."""
     rows = app.db.q(
-        "SELECT al.*, ar.name AS artist_name, ar.image AS artist_image FROM albums al "
+        f"SELECT {ALBUM_COLS}, ar.name AS artist_name, ar.image AS artist_image FROM albums al "
         "JOIN artists ar ON ar.id = al.artist_id WHERE ar.followed = 0 "
         "ORDER BY al.requested_at DESC, al.updated_at DESC LIMIT 500")
     return [_album_out(r) for r in rows]
 
 
-@route("GET", r"/api/artists/(\d+)", access="user", cache=("artists", "albums"))
+@route("GET", r"/api/artists/(\d+)", access="user", cache=("artists", "albums", "albums_live"))
 def get_artist(app, h, m, body):
     rows = _artist_rows(app, int(m.group(1)))
     if not rows:
         raise HTTPError(404, "artist not found")
-    albums = app.db.q("SELECT * FROM albums WHERE artist_id = ? ORDER BY release_date DESC, title",
+    albums = app.db.q(f"SELECT {ALBUM_COLS} FROM albums al WHERE artist_id = ? ORDER BY release_date DESC, title",
                       (int(m.group(1)),))
     return {"artist": rows[0], "albums": [_album_out(a) for a in albums]}
 
@@ -381,8 +410,10 @@ def album_action(app, h, m, body):
             a = app.album(int(m.group(1)))
             if not a:
                 raise KeyError
-            if a["status"] not in ("wanted", "searching", "queued", "downloading", "importing"):
-                res = _queue(app, me, [a["id"]], action)
+            if a["status"] == "wanted":  # "Search now": already counted, just move it to the front
+                app.search_now(a["id"])
+            elif a["status"] not in ACTIVE:
+                res = _queue(app, me, [a["id"]], action, first=True)
                 if res["limited"]:
                     raise HTTPError(429, res["message"])
             return _album_out(app.album(int(m.group(1))))
@@ -393,15 +424,15 @@ def album_action(app, h, m, body):
         raise HTTPError(400, str(e))
 
 
-@route("GET", r"/api/queue", access="user", cache=("albums",))
+@route("GET", r"/api/queue", access="user", cache=("artists", "albums", "albums_live"))
 def queue(app, h, m, body):
     marks = ",".join("?" * len(ACTIVE))
     active = app.db.q(
-        f"SELECT al.*, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
+        f"SELECT {ALBUM_COLS}, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
         f"WHERE al.status IN ({marks}) ORDER BY CASE al.status WHEN 'importing' THEN 0 WHEN 'downloading' THEN 1 "
         f"WHEN 'queued' THEN 2 ELSE 3 END, al.updated_at", ACTIVE)
     waiting = app.db.q(
-        "SELECT al.*, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
+        f"SELECT {ALBUM_COLS}, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
         "WHERE al.status IN ('wanted','not_found','failed') ORDER BY al.status, al.updated_at DESC LIMIT 200")
     return {"active": [_album_out(a) for a in active], "waiting": [_album_out(a) for a in waiting]}
 
@@ -463,7 +494,7 @@ def _today():
 @route("GET", r"/api/missing", access="user", cache=("artists", "albums"))
 def missing(app, h, m, body):
     rows = app.db.q(
-        "SELECT al.*, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
+        f"SELECT {ALBUM_COLS}, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
         "WHERE al.status = 'missing' AND " + RELEASED +
         " ORDER BY COALESCE(ar.sort_name, ar.name) COLLATE NOCASE, al.release_date DESC", (_today(),))
     groups, order = {}, []
@@ -494,7 +525,7 @@ def missing_download(app, h, m, body):
     return res
 
 
-def _queue(app, me, ids, action="download"):
+def _queue(app, me, ids, action="download", first=False):
     """Queue albums for download on behalf of `me`, respecting their daily limit."""
     remaining = app.auth.remaining_today(me)
     queued = limited = 0
@@ -502,7 +533,7 @@ def _queue(app, me, ids, action="download"):
         if remaining is not None and queued >= remaining:
             limited += 1
             continue
-        a = app.album_action(i, action, username=me["username"])
+        a = app.album_action(i, action, username=me["username"], first=first)
         if a and a["status"] == "wanted":
             queued += 1
     msg = ""
@@ -674,6 +705,14 @@ def rescan(app, h, m, body):
     return {"folders": folders, "matched": matched}
 
 
+# Cached pages that don't depend on who's asking.
+SHARED = {list_artists, get_artist, queue, missing, requests_list}
+
+
+def _json(obj):
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+
 def _cookie(header, name):
     for part in (header or "").split(";"):
         k, _, v = part.strip().partition("=")
@@ -683,25 +722,76 @@ def _cookie(header, name):
 
 
 # ----------------------------------------------------------------- handler
+class Page:
+    """A response body and its gzipped form."""
+
+    def __init__(self, data, compress=True):
+        self.data = data
+        self.gz = gzip.compress(data, 5, mtime=0) if compress and len(data) > 1024 else None
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):  # browser went away
+            super().handle_error(request, client_address)
+
+
+_static_cache = {}
+
+
+def _static_page(full):
+    """(Page, ETag) of a file in web/, kept in memory."""
+    st = os.stat(full)
+    etag = f'W/"{BOOT}-{st.st_mtime_ns}-{st.st_size}"'
+    hit = _static_cache.get(full)
+    if not hit or hit[1] != etag:
+        with open(full, "rb") as fh:
+            hit = _static_cache[full] = (Page(fh.read(), full.endswith((".html", ".js", ".css", ".svg"))), etag)
+    return hit
+
+
 def make_handler(app):
+    pages = OrderedDict()  # recent responses: (path, version) -> Page
+    pages_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
-        server_version = "Crate/1.3"
+        server_version = "Crate"
+        protocol_version = "HTTP/1.1"   # keep the connection open between requests
+        timeout = 60                    # …for this long when idle
+        disable_nagle_algorithm = True  # small replies go out at once
+        wbufsize = -1                   # headers and body together
+        extra_headers = ()
 
         def log_message(self, fmt, *args):  # quiet
             pass
 
         def _send(self, code, payload, ctype="application/json", cache=None):
-            data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+            page = payload if isinstance(payload, Page) else Page(_json(payload))
+            data = page.data
             self.send_response(code)
+            if page.gz and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                data = page.gz
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Vary", "Accept-Encoding")
             self.send_header("Cache-Control", cache or "no-store")
-            for k, v in getattr(self, "extra_headers", []):
+            for k, v in self.extra_headers:
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
+        def _not_modified(self, etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache, private")
+            self.end_headers()
+
         def _dispatch(self, method):
+            self.extra_headers = []  # one handler serves many requests on a kept-open connection
             parsed = urllib.parse.urlparse(self.path)
             self.query = urllib.parse.parse_qs(parsed.query)
             path = parsed.path
@@ -714,7 +804,6 @@ def make_handler(app):
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
                 except ValueError:
                     return self._send(400, {"error": "invalid JSON"})
-            self.extra_headers = []
             self.token = None
             self.me = None
             for meth, rx, fn, access, cache in ROUTES:
@@ -737,28 +826,38 @@ def make_handler(app):
                                                              "Ask an admin if you need this."})
                     etag = None
                     if cache and method == "GET":
-                        etag = f'W/"{BOOT}-{app.db.version(*cache)}-{self.me["id"] if self.me else 0}"'
+                        ver = f"{app.db.version(*cache)}-{_today()}"
+                        etag = f'W/"{BOOT}-{ver}-{self.me["id"] if self.me else 0}"'
                         if self.headers.get("If-None-Match") == etag:
-                            self.send_response(304)
-                            self.send_header("ETag", etag)
-                            self.send_header("Cache-Control", "no-cache, private")
-                            self.end_headers()
-                            return
+                            return self._not_modified(etag)
                         self.extra_headers.append(("ETag", etag))
+                    code, out = 200, None
                     try:
-                        return self._send(200, fn(app, self, m, body), cache="no-cache, private" if etag else None)
-                    except HTTPError as e:
-                        return self._send(e.code, {"error": str(e)})
-                    except AuthError as e:
-                        return self._send(e.code, {"error": str(e)})
-                    except UpdateError as e:
-                        return self._send(e.code, {"error": str(e)})
+                        out = self._shared(fn, m, ver) if etag and fn in SHARED else fn(app, self, m, body)
+                    except (HTTPError, AuthError, UpdateError) as e:
+                        code, out = e.code, {"error": str(e)}
                     except SlskdError as e:
-                        return self._send(502, {"error": str(e)})
+                        code, out = 502, {"error": str(e)}
                     except Exception as e:
                         traceback.print_exc()
-                        return self._send(500, {"error": f"{type(e).__name__}: {e}"})
+                        code, out = 500, {"error": f"{type(e).__name__}: {e}"}
+                    if code != 200:
+                        self.extra_headers = [x for x in self.extra_headers if x[0] != "ETag"]
+                    return self._send(code, out, cache="no-cache, private" if etag and code == 200 else None)
             return self._send(404, {"error": "not found"})
+
+        def _shared(self, fn, m, ver):
+            """A page that's the same for everyone: built once, however many tabs ask."""
+            key = (self.path, ver)
+            with pages_lock:
+                page = pages.get(key)
+            if page is None:
+                page = Page(_json(fn(app, self, m, None)))
+                with pages_lock:
+                    pages[key] = page
+                    while len(pages) > 16:
+                        pages.popitem(last=False)
+            return page
 
         def _static(self, path):
             if path in ("", "/"):
@@ -769,8 +868,11 @@ def make_handler(app):
             ctype = {"html": "text/html; charset=utf-8", "js": "text/javascript", "css": "text/css",
                      "svg": "image/svg+xml", "png": "image/png", "ico": "image/x-icon"}.get(
                 full.rsplit(".", 1)[-1], "application/octet-stream")
-            with open(full, "rb") as fh:
-                self._send(200, fh.read(), ctype)
+            page, etag = _static_page(full)
+            if self.headers.get("If-None-Match") == etag:
+                return self._not_modified(etag)
+            self.extra_headers.append(("ETag", etag))
+            self._send(200, page, ctype, cache="no-cache")
 
         def do_GET(self):
             self._dispatch("GET")
@@ -794,7 +896,7 @@ def serve(db_path, host, port):
     app = App(db_path)
     app.check_slskd()
     threading.Thread(target=app.run_worker, daemon=True, name="worker").start()
-    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    httpd = Server((host, port), make_handler(app))
     print(f"Crate is running at http://{'localhost' if host in ('0.0.0.0', '') else host}:{port}", flush=True)
     try:
         httpd.serve_forever()

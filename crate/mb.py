@@ -1,16 +1,35 @@
 """Minimal MusicBrainz client (stdlib only, rate-limited to 1 req/sec)."""
+import heapq
+import http.client
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter
+from collections import Counter, OrderedDict
 
-VERSION = "1.4"
+VERSION = "1.6"
 # MusicBrainz allows ~1 request/second per client.
 MIN_INTERVAL = float(os.environ.get("CRATE_MB_INTERVAL", "1.1"))
+
+
+# Who goes first when several requests are waiting for a turn.
+SEARCH, PICTURES, BACKGROUND = 0, 1, 2
+CACHE_SECONDS = 15 * 60  # typed searches
+
+
+class Superseded(Exception):
+    """A newer search from the same page replaced this one before it was sent."""
+
+
+def lucene(text):
+    """Typed text as a plain MusicBrainz query: AC/DC, !!! and (What's the Story)
+    contain characters the search server would otherwise read as operators."""
+    text = re.sub(r'([+\-&|!(){}\[\]^"~*?:\\/])', r"\\\1", text)
+    return re.sub(r"\b(AND|OR|NOT)\b", lambda m: m.group(1).lower(), text)
 
 
 WIKIDATA_API = os.environ.get("CRATE_WIKIDATA_URL", "https://www.wikidata.org/w/api.php")
@@ -41,39 +60,90 @@ def wikidata_file(qid, prop):
 class MusicBrainz:
     def __init__(self, settings):
         self.settings = settings
-        self._lock = threading.Lock()
+        self._turn = threading.Condition()
+        self._waiting = []      # heap of (priority, order)
+        self._order = 0
         self._last = 0.0
+        self._cache = OrderedDict()  # typed searches: url -> (time, data)
+        self._latest = {}       # page id -> its newest search
 
-    def _get(self, path, params):
+    def _wait_turn(self, prio, alive=lambda: True):
+        """Wait until this request may go out: one per MIN_INTERVAL, searches people are
+        waiting for first, then artist pictures (newest first), then background syncs."""
+        with self._turn:
+            self._order += 1
+            me = (prio, -self._order if prio == PICTURES else self._order)
+            heapq.heappush(self._waiting, me)
+            self._turn.notify_all()
+            try:
+                while True:
+                    if not alive():
+                        raise Superseded()
+                    if self._waiting[0] == me:
+                        wait = MIN_INTERVAL - (time.monotonic() - self._last)
+                        if wait <= 0:
+                            self._last = time.monotonic()
+                            return
+                        self._turn.wait(wait)
+                    else:
+                        self._turn.wait()
+            finally:
+                self._waiting.remove(me)
+                heapq.heapify(self._waiting)
+                self._turn.notify_all()
+
+    def _get(self, path, params, prio=BACKGROUND, alive=lambda: True):
         base = self.settings.mb_url.rstrip("/")
         params = dict(params, fmt="json")
         url = f"{base}/{path}?{urllib.parse.urlencode(params)}"
         ua = f"Crate/{VERSION} ( {self.settings.mb_contact} )"
-        for attempt in range(5):
-            with self._lock:
-                wait = MIN_INTERVAL - (time.monotonic() - self._last)
-                if wait > 0:
-                    time.sleep(wait)
-                self._last = time.monotonic()
+        # Someone waiting for a search would rather see an error than wait minutes.
+        tries, timeout = (3, 12) if prio == SEARCH else (5, 30)
+        for attempt in range(tries):
+            self._wait_turn(prio, alive)
             req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/json"})
+            pause = (1 if prio == SEARCH else 2) * (attempt + 1)
             try:
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
                     return json.loads(r.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                if e.code in (429, 502, 503, 504) and attempt < 4:
-                    time.sleep(2 * (attempt + 1))
-                    continue
-                raise
-            except urllib.error.URLError:
-                if attempt < 4:
-                    time.sleep(2 * (attempt + 1))
-                    continue
-                raise
+                if e.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
+                    raise
+                try:
+                    pause = min(max(pause, float(e.headers.get("Retry-After") or 0)), 5 if prio == SEARCH else 30)
+                except ValueError:
+                    pass
+            except (OSError, http.client.HTTPException, ValueError):  # unreachable, timed out or cut off
+                if attempt == tries - 1:
+                    raise
+            time.sleep(pause)
         raise RuntimeError("MusicBrainz request failed")
 
+    def _search(self, path, params, page=None):
+        """A typed search: remembered for a while, and dropped if the same page has
+        already asked for something newer (typing 'mich', 'micha', 'michael')."""
+        key = path + "?" + urllib.parse.urlencode(params) + "@" + self.settings.mb_url
+        with self._turn:
+            token = object()
+            if page:
+                if len(self._latest) > 500:
+                    self._latest.clear()
+                self._latest[page] = token
+                self._turn.notify_all()
+            hit = self._cache.get(key)
+            if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
+                self._cache.move_to_end(key)
+                return hit[1]
+        data = self._get(path, params, SEARCH, lambda: not page or self._latest.get(page, token) is token)
+        with self._turn:
+            self._cache[key] = (time.monotonic(), data)
+            while len(self._cache) > 200:
+                self._cache.popitem(last=False)
+        return data
+
     # ---------------------------------------------------------------------
-    def search_artists(self, query, limit=10):
-        data = self._get("artist", {"query": query, "limit": limit})
+    def search_artists(self, query, limit=10, page=None):
+        data = self._search("artist", {"query": lucene(query), "limit": limit}, page)
         out = []
         for a in data.get("artists", []):
             span = a.get("life-span") or {}
@@ -92,7 +162,7 @@ class MusicBrainz:
         return out
 
     def get_artist(self, mbid):
-        a = self._get(f"artist/{mbid}", {})
+        a = self._get(f"artist/{mbid}", {}, SEARCH)
         return {
             "mbid": a["id"],
             "name": a.get("name"),
@@ -101,14 +171,14 @@ class MusicBrainz:
             "country": a.get("country", ""),
         }
 
-    def artist_info(self, mbid):
+    def artist_info(self, mbid, prio=PICTURES):
         """Picture + a few notable releases, to help tell same-named artists apart.
 
         Picture comes from (in order): an 'image' URL relation on MusicBrainz,
         the artist's Wikidata photo (P18) or logo (P154). If none exists the UI
         falls back to album covers from the Cover Art Archive.
         """
-        a = self._get(f"artist/{mbid}", {"inc": "url-rels+release-groups"})
+        a = self._get(f"artist/{mbid}", {"inc": "url-rels+release-groups"}, prio)
         image, source, wikidata = None, None, None
         for rel in a.get("relations", []) or []:
             url = ((rel.get("url") or {}).get("resource") or "")
@@ -157,15 +227,15 @@ class MusicBrainz:
                 "year": date[:4] if date else "", "artist_mbid": aid, "artist_name": aname,
                 "disambiguation": g.get("disambiguation", ""), "score": g.get("score")}
 
-    def search_release_groups(self, query, limit=12):
+    def search_release_groups(self, query, limit=12, page=None):
         """Albums/EPs/singles matching free text, e.g. 'ok computer' or 'radiohead kid a'."""
-        data = self._get("release-group", {"query": query, "limit": limit})
+        data = self._search("release-group", {"query": lucene(query), "limit": limit}, page)
         return [self._group(g) for g in data.get("release-groups", [])]
 
     def release_group(self, rg_mbid):
-        return self._group(self._get(f"release-group/{rg_mbid}", {"inc": "artist-credits"}))
+        return self._group(self._get(f"release-group/{rg_mbid}", {"inc": "artist-credits"}, SEARCH))
 
-    def release_groups(self, artist_mbid):
+    def release_groups(self, artist_mbid, prio=BACKGROUND):
         """All release groups (albums, EPs, singles...) for an artist."""
         out, offset = [], 0
         while True:
@@ -173,7 +243,7 @@ class MusicBrainz:
                 "artist": artist_mbid,
                 "limit": 100,
                 "offset": offset,
-            })
+            }, prio)
             groups = data.get("release-groups", [])
             for g in groups:
                 date = g.get("first-release-date") or ""

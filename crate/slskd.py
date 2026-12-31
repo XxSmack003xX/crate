@@ -1,5 +1,7 @@
 """Thin client for the slskd REST API (v0)."""
+import http.client
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,6 +20,7 @@ _USE_APPLICATION_STATE = set()
 
 
 _NO_EVENTS = set()  # slskd base URLs without an event log (older versions)
+_NO_STOP = set()    # slskd base URLs where stopping a search early loses its results
 
 
 class Slskd:
@@ -37,14 +40,24 @@ class Slskd:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                raw = r.read()
-                if not raw:
-                    return None
+            for attempt in (0, 1):
                 try:
-                    return json.loads(raw.decode("utf-8"))
-                except ValueError:
-                    return raw.decode("utf-8", "replace")
+                    with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                        raw = r.read()
+                    break
+                except urllib.error.HTTPError:
+                    raise
+                except (OSError, http.client.HTTPException):
+                    # A dropped connection (slskd busy or restarting). Reading is safe to repeat.
+                    if attempt or method != "GET":
+                        raise
+                    time.sleep(0.5)
+            if not raw:
+                return None
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except ValueError:
+                return raw.decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             if allow_404 and e.code == 404:
                 return None
@@ -62,6 +75,8 @@ class Slskd:
             raise SlskdError(f"slskd {method} {path} -> HTTP {e.code} {detail}", e.code) from e
         except urllib.error.URLError as e:
             raise SlskdError(f"Can't reach slskd at {self.base}: {e.reason}") from e
+        except (OSError, http.client.HTTPException) as e:  # timed out or cut off mid-reply
+            raise SlskdError(f"slskd at {self.base} stopped responding: {e or type(e).__name__}") from e
 
     @staticmethod
     def _u(username):
@@ -85,7 +100,8 @@ class Slskd:
         return server
 
     # ---- searches --------------------------------------------------------
-    def start_search(self, text, timeout_s=45):
+    def start_search(self, text, timeout_s=15):
+        """timeout_s: slskd ends the search this long after the *last* reply came in."""
         sid = str(uuid.uuid4())
         body = {
             "id": sid,
@@ -113,6 +129,22 @@ class Slskd:
 
     def search_responses(self, sid):
         return self._req("GET", f"/searches/{sid}/responses", allow_404=True) or []
+
+    def can_stop(self):
+        return self.base not in _NO_STOP
+
+    def stop_search(self, sid):
+        """End a running search now; slskd keeps the replies it already has."""
+        try:
+            self._req("PUT", f"/searches/{sid}")
+            return True
+        except SlskdError as e:
+            if e.status in (400, 404, 405, 501):
+                _NO_STOP.add(self.base)
+            return False
+
+    def stop_loses_results(self):
+        _NO_STOP.add(self.base)
 
     def delete_search(self, sid):
         try:

@@ -1,6 +1,7 @@
 """Turn raw slskd search responses into ranked album download candidates."""
 import re
 import unicodedata
+from functools import lru_cache
 
 AUDIO_EXT = {"flac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "alac", "ape", "wv", "aiff", "aif", "wma"}
 LOSSLESS = {"flac", "alac", "ape", "wv", "wav", "aiff", "aif"}
@@ -9,17 +10,24 @@ DISC_RE = re.compile(r"^(cd|disc|disk|dvd)\s*[-_.]?\s*\d+\b.*$", re.I)
 EXTRA_RE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
 
 
+_NONWORD = re.compile(r"[\W_]+", re.UNICODE)
+
+
+@lru_cache(maxsize=65536)
 def normalize(s):
     """Lowercase, strip accents/punctuation, collapse whitespace."""
     if not s:
         return ""
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.lower().replace("&", " and ").replace("’", "'")
-    s = s.replace("'", "")
-    s = re.sub(r"[^\w]+", " ", s, flags=re.UNICODE)
-    s = s.replace("_", " ")
-    return re.sub(r"\s+", " ", s).strip()
+    if not s.isascii():
+        s = unicodedata.normalize("NFKD", s)
+        s = "".join(c for c in s if not unicodedata.combining(c)).replace("’", "'")
+    s = s.lower().replace("&", " and ").replace("'", "")
+    return _NONWORD.sub(" ", s).strip()
+
+
+def fold(s):
+    """Letters without accents: 'Björk' -> 'Bjork'."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
 
 
 def strip_extras(title):
@@ -32,6 +40,7 @@ def search_queries(artist, title):
     """Search strings to try, in order.
 
     1. "Artist Album" — the normal case.
+       ("Bjork Homogenic" follows "Björk Homogenic": Soulseek matches letters exactly.)
     2. "Album" alone — many folders don't name the artist, and some artists' names
        are on Soulseek's excluded-phrases list, so searches that include them come
        back empty (e.g. Michael Jackson). The artist is still checked against the
@@ -42,6 +51,7 @@ def search_queries(artist, title):
     base = strip_extras(title)
     clean = lambda s: re.sub(r"\s+", " ", re.sub(r"[^\w\s'*]", " ", s, flags=re.UNICODE)).strip()
     queries = [clean(f"{artist} {base}")]
+    queries.append(fold(queries[0]))  # dropped below when it's the same
     words = [w for w in normalize(base).split() if w]
     # Title alone, unless it's too short to mean anything on its own ("21", "X").
     if words and len(normalize(base)) >= 3:
@@ -79,9 +89,14 @@ def _ext(f):
     return e
 
 
-def _split(path):
-    parts = [p for p in re.split(r"[\\/]", path) if p]
-    return parts[:-1], parts[-1] if parts else ""
+@lru_cache(maxsize=4096)
+def _folder(path):
+    """(album folder, disc subfolder) for a remote folder path."""
+    dirs = [p for p in path.split("\\") if p]
+    sub = ""
+    if len(dirs) >= 2 and DISC_RE.match(dirs[-1]):
+        sub = dirs.pop()
+    return "\\".join(dirs), sub
 
 
 def group_responses(responses):
@@ -95,22 +110,20 @@ def group_responses(responses):
         for f in files:
             if f.get("isLocked"):
                 continue
-            dirs, name = _split(f.get("filename", ""))
-            if not dirs:
+            folder, _, name = (f.get("filename") or "").replace("/", "\\").rpartition("\\")
+            directory, sub = _folder(folder)
+            if not directory or not name:
                 continue
-            sub = ""
-            if len(dirs) >= 2 and DISC_RE.match(dirs[-1]):
-                sub = dirs[-1]
-                dirs = dirs[:-1]
-            key = (user, "\\".join(dirs))
-            g = groups.setdefault(key, {
-                "username": user,
-                "directory": "\\".join(dirs),
-                "free_slot": bool(resp.get("hasFreeUploadSlot")),
-                "speed": int(resp.get("uploadSpeed") or 0),
-                "queue": int(resp.get("queueLength") or 0),
-                "files": [],
-            })
+            g = groups.get((user, directory))
+            if g is None:
+                g = groups[(user, directory)] = {
+                    "username": user,
+                    "directory": directory,
+                    "free_slot": bool(resp.get("hasFreeUploadSlot")),
+                    "speed": int(resp.get("uploadSpeed") or 0),
+                    "queue": int(resp.get("queueLength") or 0),
+                    "files": [],
+                }
             g["files"].append({
                 "filename": f["filename"],
                 "size": int(f.get("size") or 0),
@@ -186,32 +199,40 @@ def rank_candidates(responses, artist, title, track_count=None, track_titles=Non
         dirs = g["directory"].split("\\")
         last = normalize(dirs[-1])
         last_two = normalize(" ".join(dirs[-2:]))
-        whole = normalize(g["directory"] + " " + " ".join(f["name"] for f in files))
 
-        # Album title must appear in the folder name (or parent for short titles).
-        if n_title and n_title not in last_two and n_full_title not in last_two:
+        # Album title should appear in the folder name (or parent for short titles).
+        # A folder named some other way still counts below if everything else fits.
+        title_ok = not n_title or n_title in last_two or n_full_title in last_two
+        if not title_ok and (len(n_tracks) < 5 or n > len(n_tracks) + 3):
             reject("title")
             continue
 
         # Track-title overlap with the expected tracklist.
         ratio = None
         if n_tracks:
-            names = [normalize(f["name"].rsplit(".", 1)[0]) for f in files]
-            hits = sum(1 for t in n_tracks if any(t in nm for nm in names))
-            ratio = hits / len(n_tracks)
+            # One string, with a separator no title contains: far fewer comparisons.
+            names = "|".join(normalize(f["name"].rsplit(".", 1)[0]) for f in files)
+            ratio = sum(1 for t in n_tracks if t in names) / len(n_tracks)
+            if not title_ok and ratio < 0.9:
+                reject("title")
+                continue
             if len(n_tracks) >= 4 and ratio < 0.4:
                 reject("tracks")
                 continue
 
         # Artist should appear somewhere in the path or filenames. Plenty of folders
         # are just "Thriller (1982)", so a closely matching tracklist also counts.
+        whole = normalize(g["directory"]) + "|" + "|".join(normalize(f["name"]) for f in files)
         artist_ok = not n_artist or n_artist in whole or (
             n_artist.startswith("the ") and n_artist[4:] in whole)
+        if not title_ok and not artist_ok:
+            reject("title")
+            continue
         if not artist_ok and not (ratio is not None and len(n_tracks) >= 3 and ratio >= 0.75):
             reject("artist")
             continue
 
-        score = 1000 - prefs.index(fmt) * 300 - (0 if artist_ok else 150)
+        score = 1000 - prefs.index(fmt) * 300 - (0 if artist_ok else 150) - (0 if title_ok else 250)
         if ratio is not None:
             score += int(ratio * 200)
         if track_count and n == track_count:

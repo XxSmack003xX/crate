@@ -476,6 +476,7 @@ function banner() {
 
 /* ---------------- artists list ---------------- */
 let searchSeq = 0;
+const PAGE_ID = Math.random().toString(36).slice(2, 12);  // lets the server drop this tab's outdated searches
 const ls = { get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
              set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
 let searchMode = ls.get("crate.searchMode", "artists"), addMonitor = ls.get("crate.addMonitor", "all");
@@ -610,7 +611,7 @@ async function doSearch(term) {
   const seq = ++searchSeq;
   res.hidden = false; res.innerHTML = `<div class="empty">Searching…</div>`;
   let items;
-  try { items = await api("/api/mb/artists?q=" + encodeURIComponent(term)); }
+  try { items = await api(`/api/mb/artists?page=${PAGE_ID}&q=${encodeURIComponent(term)}`); }
   catch (e) { if (seq === searchSeq) res.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   if (seq !== searchSeq) return;
   if (!items.length) { res.innerHTML = `<div class="empty">No artists found</div>`; return; }
@@ -634,7 +635,7 @@ async function doAlbumSearch(term) {
   const res = $("#res"), seq = ++searchSeq;
   res.hidden = false; res.innerHTML = `<div class="empty">Searching…</div>`;
   let items;
-  try { items = await api("/api/mb/albums?q=" + encodeURIComponent(term)); }
+  try { items = await api(`/api/mb/albums?page=${PAGE_ID}&q=${encodeURIComponent(term)}`); }
   catch (e) { if (seq === searchSeq) res.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   if (seq !== searchSeq) return;
   if (!items.length) { res.innerHTML = `<div class="empty">No albums found</div>`; return; }
@@ -981,9 +982,12 @@ async function viewDiscover(first) {
   loadRecInfo(shown.map(r => r.mbid));
 }
 
+const SEARCH_STATE = {
+  downloads: "Enough albums have a source for now. Searching carries on as downloads finish.",
+  limit: "Sent as many searches as Soulseek allows for now. The next goes out within a few minutes." };
 async function viewQueue(first) {
   const q = await api("/api/queue");
-  if (unchanged(first, [q, status && status.slskd, status && status.searches_paused, status && status.search_paused_min])) return;
+  if (unchanged(first, [q, status && status.slskd, status && status.searches_paused, status && status.search_paused_min, status && status.search_state])) return;
   const row = a => `<div class="row">${cover(a.mbid, a.title, 250)}
     <div style="min-width:0"><div class="t"><a href="#/artist/${a.artist_id}">${esc(a.artist_name)}</a> — ${esc(a.title)} <span class="sub">${esc(a.year || "")}</span></div>
       <div class="d sub" style="font-size:13px">${esc(a.status_detail || (a.status === "wanted" ? "Waiting for a search slot" : ""))}${a.status === "not_found" && a.next_retry ? ` · next try ${ago(a.next_retry)}` : ""}</div>
@@ -997,6 +1001,7 @@ async function viewQueue(first) {
     <h2>In progress · ${q.active.length}</h2>
     ${q.active.length ? `<div class="list">${q.active.map(row).join("")}</div>` : `<div class="list"><div class="empty">Nothing downloading right now.</div></div>`}
     <h2>Waiting · ${waiting.length}</h2>
+    ${waiting.length && SEARCH_STATE[status && status.search_state] ? `<div class="sub" style="font-size:13px;margin:-6px 0 10px">${SEARCH_STATE[status.search_state]}</div>` : ""}
     ${waiting.length ? `<div class="list">${waiting.map(row).join("")}</div>` : `<div class="list"><div class="empty">Nothing waiting.</div></div>`}`;
   bindAlbumActions();
   bindClearSearches();
@@ -1424,8 +1429,8 @@ async function viewGeneral() {
       ${f("min_bitrate", "Minimum MP3 bitrate", "kbps — lower-quality lossy sources are ignored", "number", "min=64 max=320")}
     </div>
     <div class="fs"><h3>Behaviour</h3>
-      ${f("search_timeout", "Search time (seconds)", "How long each Soulseek search collects results", "number", "min=10 max=300")}
-      ${f("max_active_searches", "Searches at once", "", "number", "min=1 max=10")}
+      ${f("search_timeout", "Longest search (seconds)", "Most searches finish in about 10 seconds: Crate stops once enough people have replied", "number", "min=10 max=300")}
+      ${f("max_active_searches", "Searches at once", "slskd runs 2 at a time; extra ones wait their turn", "number", "min=1 max=10")}
       ${f("max_active_downloads", "Albums downloading at once", "", "number", "min=1 max=20")}
       ${f("stall_minutes", "Give up on a source after", "minutes without progress (incl. waiting in their queue)", "number", "min=5")}
       ${f("retry_hours", "Retry not-found albums every", "hours (backs off on repeated misses)", "number", "min=1")}

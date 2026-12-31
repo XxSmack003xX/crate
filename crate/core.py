@@ -13,6 +13,7 @@ Album lifecycle (albums.status):
 """
 import json
 import os
+import queue
 import re
 import shutil
 import threading
@@ -28,13 +29,20 @@ from .updater import Updater
 from .library import Library
 from .locate import Finder, split_remote
 from .matcher import explain, rank_candidates, search_queries
-from .mb import MusicBrainz
+from .mb import BACKGROUND, PICTURES, MusicBrainz
 from .recommend import Recommender
 from .slskd import Slskd, SlskdError
 
 ACTIVE = ("searching", "queued", "downloading", "importing")
-# Minimum seconds between starting two Soulseek searches.
-SEARCH_SPACING = float(os.environ.get("CRATE_SEARCH_SPACING", "8"))
+# Soulseek's server bans accounts for 30 minutes when they search too often; other
+# clients stay under 34 searches per 220 seconds. Up to that many can go out quickly.
+SEARCH_SPACING = float(os.environ.get("CRATE_SEARCH_SPACING", "2"))  # seconds between two searches
+SEARCH_BUDGET = int(os.environ.get("CRATE_SEARCH_BUDGET", "30"))      # searches per window…
+SEARCH_WINDOW = 220.0                                                 # …of this many seconds
+PLENTY = 60           # this many users replied: enough to choose a good source from
+QUIET = 5.0           # …or replies stopped coming for this long
+TRACKS_WAIT = 25.0    # how long a finished search waits for a slow MusicBrainz tracklist
+SOURCES_AHEAD = 10    # albums with a source found, waiting for a free download slot
 BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -75,6 +83,22 @@ def _loads(s, default):
         return default
 
 
+class _Wake:
+    """One set() wakes every background loop; each loop waits on its own event."""
+
+    def __init__(self):
+        self._events = []
+
+    def listener(self):
+        e = threading.Event()
+        self._events.append(e)
+        return e
+
+    def set(self):
+        for e in self._events:
+            e.set()
+
+
 def _safe(part):
     part = BAD_CHARS.sub("_", part or "").strip().rstrip(". ")
     return part or "_"
@@ -92,15 +116,29 @@ class App:
         self.auth = Auth(self.db)
         self.updater = Updater(self, db_path)
         self.stop = threading.Event()
-        self.wake = threading.Event()
+        self.wake = _Wake()
+        self._transfer_wake = self.wake.listener()
+        self._search_wake = self.wake.listener()
         self._sync_lock = threading.Lock()
         self.worker_error = None
+        self.search_error = None
+        self._check_lock = threading.Lock()
+        self._search_thread = False    # searches run in their own loop (see run_worker)
+        self._watch = {}               # search id -> how its replies are coming in
+        self._tracks_jobs = queue.Queue()
+        self._tracks_thread = None
+        self._tracks = set()           # ids of albums whose tracklist is being fetched
         self.last_tick = None
+        self.status_counts = (None, {}, 0)  # cached for /api/status
         self.last_scan = 0.0
         # Search throttling / back-off (see _start_searches).
         self.last_search_start = 0.0
         self.search_pause_until = 0.0
         self.search_failures = 0
+        self.search_state = None       # why no new search is starting, for the Queue page
+        cutoff = time.time() - SEARCH_WINDOW
+        self.db.x("DELETE FROM search_log WHERE ts < ?", (cutoff,))
+        self._recent = [r["ts"] for r in self.db.q("SELECT ts FROM search_log ORDER BY ts")]
         self.slskd_status = {"ok": None, "message": "Not checked yet"}
         # Clean up states interrupted by a restart.
         self.db.x("UPDATE artists SET sync_status = 'pending' WHERE sync_status = 'syncing'")
@@ -118,6 +156,10 @@ class App:
             "JOIN artists ar ON ar.id = al.artist_id WHERE al.id = ?", (album_id,))
 
     def check_slskd(self):
+        with self._check_lock:  # both background loops use it
+            return self._check_slskd()
+
+    def _check_slskd(self):
         prev = self.slskd_status.get("ok")
         if not self.configured():
             self.slskd_status = {"ok": False, "message": "Add your slskd URL and API key in Settings"}
@@ -194,7 +236,7 @@ class App:
         self.db.x(
             "UPDATE albums SET status = 'wanted', status_detail = 'Waiting to search', search_id = NULL, "
             "query_index = 0, next_retry = NULL, attempts = 0, tried_users = '[]', candidates = NULL, "
-            "candidate_index = 0, search_notes = NULL, updated_at = ? "
+            "candidate_index = 0, search_notes = NULL, priority = 0, updated_at = ? "
             "WHERE status IN ('searching', 'not_found') "
             "OR (status = 'wanted' AND (next_retry IS NOT NULL OR COALESCE(query_index, 0) > 0))", (now_iso(),))
         self.db.save_settings({"searches_paused": "false"})
@@ -215,7 +257,7 @@ class App:
         return path
 
     def rescan_library(self):
-        n = self.library.scan()
+        n = self.library.scan(full=True)
         self.last_scan = time.monotonic()
         changed = 0
         for a in self.db.q(
@@ -229,7 +271,7 @@ class App:
         return n, changed
 
     # --------------------------------------------------------------- artists
-    def artist_info(self, mbid):
+    def artist_info(self, mbid, prio=PICTURES):
         """Picture + notable releases for an artist, cached for 30 days."""
         row = self.db.one("SELECT data, fetched_at FROM artist_info WHERE mbid = ?", (mbid,))
         if row:
@@ -245,7 +287,7 @@ class App:
                     self.db.x("UPDATE artists SET image = ? WHERE mbid = ? AND (image IS NULL OR image = '')",
                               (info["image"], mbid))
                 return info
-        info = self.mb.artist_info(mbid)
+        info = self.mb.artist_info(mbid, prio)
         self.db.x("INSERT INTO artist_info (mbid, data, fetched_at) VALUES (?,?,?) "
                   "ON CONFLICT(mbid) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
                   (mbid, json.dumps(info), now_iso()))
@@ -332,18 +374,20 @@ class App:
             return 0
         rules = self.artist_rules(artist)
         changed = 0
-        for a in self.db.q(
-                "SELECT * FROM albums WHERE artist_id = ? AND requested_by IS NULL AND ("
-                "status = 'missing' OR (status = 'wanted' AND COALESCE(attempts, 0) = 0 "
-                "AND COALESCE(query_index, 0) = 0 AND search_id IS NULL) "
-                "OR (status = 'skipped' AND skip_reason IN ('type', 'before_follow')))", (artist_id,)):
-            status, detail, reason = self.classify(rules, a)
-            if status == a["status"] and reason == a.get("skip_reason"):
-                continue
-            if status == "wanted":
-                detail = "Waiting to search"
-            self.db.update_album(a["id"], status=status, status_detail=detail, skip_reason=reason)
-            changed += 1
+        with self.db.tx():
+            for a in self.db.q(
+                    "SELECT id, status, skip_reason, primary_type, secondary_types, release_date FROM albums "
+                    "WHERE artist_id = ? AND requested_by IS NULL AND ("
+                    "status = 'missing' OR (status = 'wanted' AND COALESCE(attempts, 0) = 0 "
+                    "AND COALESCE(query_index, 0) = 0 AND search_id IS NULL) "
+                    "OR (status = 'skipped' AND skip_reason IN ('type', 'before_follow')))", (artist_id,)):
+                status, detail, reason = self.classify(rules, a)
+                if status == a["status"] and reason == a.get("skip_reason"):
+                    continue
+                if status == "wanted":
+                    detail = "Waiting to search"
+                self.db.update_album(a["id"], status=status, status_detail=detail, skip_reason=reason)
+                changed += 1
         if changed:
             self.wake.set()
         return changed
@@ -437,42 +481,52 @@ class App:
             if not artist:
                 return
             self.db.x("UPDATE artists SET sync_status = 'syncing' WHERE id = ?", (artist_id,))
-            if not artist.get("image"):
-                try:
-                    self.artist_info(artist["mbid"])
-                except Exception:
-                    pass
+            fresh = not artist.get("last_synced")  # someone just added it: go before routine syncs
             try:
-                groups = self.mb.release_groups(artist["mbid"])
+                groups = self.mb.release_groups(artist["mbid"], PICTURES if fresh else BACKGROUND)
                 rules = self.artist_rules(artist)
                 auto = rules["auto"]
                 followed = artist.get("followed") is None or bool(artist.get("followed"))
-                if time.monotonic() - self.last_scan > 60:
-                    self.library.scan()
-                    self.last_scan = time.monotonic()
-                new = have = 0
+                known = {}
+                for i in range(0, len(groups), 500):
+                    ids = [g["mbid"] for g in groups[i:i + 500]]
+                    known.update((r["mbid"], r) for r in self.db.q(
+                        "SELECT id, mbid, title, release_date, year, primary_type, secondary_types FROM albums "
+                        f"WHERE mbid IN ({','.join('?' * len(ids))})", ids))
+                updates, inserts = [], []
+                have = 0
                 for g in groups:
-                    row = self.db.one("SELECT id FROM albums WHERE mbid = ?", (g["mbid"],))
+                    row = known.get(g["mbid"])
                     if not row and not followed:
                         continue  # request-only artist: just refresh the albums you asked for
                     if row:
-                        self.db.update_album(row["id"], title=g["title"], release_date=g["release_date"],
-                                             year=g["year"], primary_type=g["primary_type"],
-                                             secondary_types=json.dumps(g["secondary_types"]))
+                        new_vals = {"title": g["title"], "release_date": g["release_date"], "year": g["year"],
+                                    "primary_type": g["primary_type"],
+                                    "secondary_types": json.dumps(g["secondary_types"])}
+                        if any(row[k] != v for k, v in new_vals.items()):
+                            updates.append((row["id"], new_vals))
                         continue
+                    if not inserts and time.monotonic() - self.last_scan > 60:
+                        self.library.scan()
+                        self.last_scan = time.monotonic()
                     path = self.find_in_library(artist["name"], g["title"], artist.get("local_name"))
                     if path:
                         status, detail, reason = "have", "Already in your library", None
                         have += 1
                     else:
                         status, detail, reason = self.classify(rules, g)
-                    self.db.x(
-                        "INSERT INTO albums (mbid, artist_id, title, primary_type, secondary_types, release_date, "
-                        "year, status, status_detail, path, skip_reason, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (g["mbid"], artist_id, g["title"], g["primary_type"], json.dumps(g["secondary_types"]),
-                         g["release_date"], g["year"], status, detail, path, reason, now_iso()),
-                    )
-                    new += 1
+                    inserts.append((g["mbid"], artist_id, g["title"], g["primary_type"],
+                                    json.dumps(g["secondary_types"]), g["release_date"], g["year"], status, detail,
+                                    path, reason, now_iso()))
+                with self.db.tx():
+                    for album_id, vals in updates:
+                        self.db.update_album(album_id, **vals)
+                    for row in inserts:
+                        self.db.x(
+                            "INSERT INTO albums (mbid, artist_id, title, primary_type, secondary_types, release_date, "
+                            "year, status, status_detail, path, skip_reason, updated_at) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(mbid) DO NOTHING", row)
+                new = len(inserts)
                 self.db.x("UPDATE artists SET last_synced = ?, sync_status = 'ok' WHERE id = ?",
                           (now_iso(), artist_id))
                 wanted = self.db.one("SELECT COUNT(*) n FROM albums WHERE artist_id = ? AND status = 'wanted'",
@@ -488,9 +542,15 @@ class App:
             except Exception as e:
                 self.db.x("UPDATE artists SET sync_status = ? WHERE id = ?", (f"error: {e}", artist_id))
                 self.db.event(f"Couldn't fetch discography for {artist['name']}: {e}", "error", artist_id=artist_id)
+        if not artist.get("image"):  # after the albums, which matter more
+            try:
+                self.artist_info(artist["mbid"], PICTURES if fresh else BACKGROUND)
+            except Exception:
+                pass
 
     # ---------------------------------------------------------------- albums
-    def album_action(self, album_id, action, username=None):
+    def album_action(self, album_id, action, username=None, first=False):
+        """first: put it at the front of the search queue (someone clicked this one album)."""
         a = self.album(album_id)
         if not a:
             raise KeyError("album not found")
@@ -501,7 +561,7 @@ class App:
                 self.db.update_album(album_id, status="have", status_detail="Already in your library", path=path)
             else:
                 self.db.update_album(album_id, status="wanted", status_detail="Waiting to search", query_index=0,
-                                     skip_reason=None,
+                                     skip_reason=None, search_notes=None, priority=1 if first else 0,
                                      candidates=None, candidate_index=0, tried_users="[]", attempts=0,
                                      next_retry=None, search_id=None,
                                      requested_by=username, requested_at=now_iso() if username else None)
@@ -518,7 +578,7 @@ class App:
             if a["status"] == "downloading":
                 self._abandon(self.slskd(), a, "skipped by you")
         elif action == "recheck":
-            self.library.scan()
+            self.library.scan(full=True)
             path = self.find_in_library(a["artist_name"], a["title"], a.get("local_name"))
             if path:
                 self.db.update_album(album_id, status="have", status_detail="Already in your library", path=path)
@@ -526,6 +586,12 @@ class App:
             raise ValueError(f"unknown action {action}")
         self.wake.set()
         return self.album(album_id)
+
+    def search_now(self, album_id):
+        """Move a waiting album to the front of the queue, without its retry delay."""
+        self.db.update_album(album_id, {"status": "wanted"}, priority=1, next_retry=None,
+                             status_detail="Next in line to search")
+        self.wake.set()
 
     def _cancel_active(self, a):
         if not a or not self.configured():
@@ -544,8 +610,13 @@ class App:
 
     # ---------------------------------------------------------------- worker
     def run_worker(self):
+        """Background work, in two loops so neither holds up the other: this one follows
+        downloads and imports (copying a big album can take a while), the other searches."""
         threading.Thread(target=self.recs.loop, args=(self.stop,), daemon=True, name="recommendations").start()
+        self._search_thread = True
+        threading.Thread(target=self._search_loop, daemon=True, name="searches").start()
         while not self.stop.is_set():
+            self._transfer_wake.clear()
             try:
                 self.tick()
                 self.worker_error = None
@@ -553,8 +624,30 @@ class App:
                 self.worker_error = str(e)
                 traceback.print_exc()
             self.last_tick = now_iso()
-            self.wake.wait(float(os.environ.get("CRATE_TICK_SECONDS", "5")))
-            self.wake.clear()
+            self._transfer_wake.wait(float(os.environ.get("CRATE_TICK_SECONDS", "5")))
+
+    def _search_loop(self):
+        idle = float(os.environ.get("CRATE_TICK_SECONDS", "5"))
+        while not self.stop.is_set():
+            self._search_wake.clear()
+            wait = idle
+            try:
+                if self.configured() and self.slskd_status["ok"]:
+                    self.search_tick(self.slskd())
+                    # Follow running searches closely, and start the next as soon as it's allowed.
+                    wait = min(idle, 1.0 if self._watch or self.search_state == "spacing" else idle)
+                self.search_error = None
+            except SlskdError as e:  # the other loop checks the connection and reports it
+                self.search_error = None
+                print(f"[warn] search loop: {e}", flush=True)
+            except Exception as e:
+                self.search_error = str(e)
+                traceback.print_exc()
+            self._search_wake.wait(wait)
+
+    def search_tick(self, sl):
+        self._poll_searches(sl)
+        self._start_searches(sl)
 
     def tick(self):
         try:
@@ -566,18 +659,21 @@ class App:
             return
         sl = self.slskd()
         # Never search or download unless slskd is actually logged in to Soulseek:
-        # searches sent while disconnected fail instantly (HTTP 400).
+        # searches sent while disconnected fail instantly.
+        was_ok = self.slskd_status["ok"]
         st = self.check_slskd()
         if not st["ok"]:
             # Pause stall timers so downloads aren't abandoned because of the outage.
             self.db.x("UPDATE albums SET dl_last_change = ? WHERE status = 'downloading'", (now_iso(),))
             return
+        if not was_ok:
+            self._search_wake.set()
         try:
             self._poll_downloads(sl)
             self._poll_imports(sl)
-            self._poll_searches(sl)
+            if not self._search_thread:
+                self.search_tick(sl)
             self._start_queued(sl)
-            self._start_searches(sl)
         except SlskdError as e:
             self.slskd_status = {"ok": False, "message": str(e)}
             raise
@@ -598,136 +694,281 @@ class App:
         return self.db.one(f"SELECT COUNT(*) n FROM albums WHERE status IN ({marks})", statuses)["n"]
 
     # -- searching
+    def _search_allowed(self):
+        """Seconds until the next search may be sent (0 = now)."""
+        if SEARCH_SPACING <= 0:
+            return 0.0
+        now = time.time()
+        self._recent = [t for t in self._recent if now - SEARCH_WINDOW < t <= now]
+        wait = SEARCH_SPACING - (time.monotonic() - self.last_search_start)
+        if len(self._recent) >= SEARCH_BUDGET:
+            wait = max(wait, self._recent[-SEARCH_BUDGET] + SEARCH_WINDOW - now)
+        return max(0.0, wait)
+
     def _start_searches(self, sl):
-        max_s = max(self.settings.int("max_active_searches"), 1)
+        """Start at most one search, if there's a free slot and Soulseek's limits allow it."""
+        self.search_state = None
+        if self._count("searching") >= max(self.settings.int("max_active_searches"), 1):
+            return
         max_d = max(self.settings.int("max_active_downloads"), 1)
-        slots = max_s - self._count("searching")
-        if slots <= 0 or self._count("queued", "downloading") >= max_d * 2:
+        if self._count("queued") >= max(SOURCES_AHEAD, max_d * 2):
+            self.search_state = "downloads"  # sources go stale, so don't look too far ahead
             return
-        mono = time.monotonic()
-        if mono < self.search_pause_until or self.searches_paused():
+        if time.monotonic() < self.search_pause_until or self.searches_paused():
             return
-        # Space searches out so Soulseek never sees a burst from us.
-        if mono - self.last_search_start < SEARCH_SPACING:
+        wait = self._search_allowed()
+        if wait:
+            self.search_state = "spacing" if wait <= max(SEARCH_SPACING, 5) else "limit"
             return
-        slots = 1  # at most one new search per tick
         now = now_iso()
         today = _utcnow().date().isoformat()
         rows = self.db.q(
-            "SELECT al.*, ar.name AS artist_name, ar.local_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
+            "SELECT al.id, al.artist_id, al.mbid, al.title, al.tracks, al.query_index, al.attempts, al.status, "
+            "al.search_notes, ar.name AS artist_name, ar.local_name "
+            "FROM albums al JOIN artists ar ON ar.id = al.artist_id "
             "WHERE ar.monitored = 1 "
             "AND ((al.status = 'wanted' AND (al.next_retry IS NULL OR al.next_retry <= ?1)) "
             "     OR (al.status = 'not_found' AND al.next_retry <= ?1)) "
             "AND (al.release_date IS NULL OR al.release_date = '' OR al.release_date <= ?2) "
-            "ORDER BY al.status = 'not_found', al.next_retry IS NOT NULL, ar.added_at, al.release_date DESC "
-            "LIMIT ?3",
-            (now, today, slots))
-        if rows and time.monotonic() - self.last_scan > 3600:
+            # Clicked "Search now" first, then half-finished searches, then never-tried albums.
+            "ORDER BY COALESCE(al.priority, 0) DESC, COALESCE(al.query_index, 0) = 0, al.status = 'not_found', "
+            "al.next_retry IS NOT NULL, ar.added_at, al.release_date DESC LIMIT 1",
+            (now, today))
+        if not rows:
+            return
+        if time.monotonic() - self.last_scan > 3600:
             self.library.scan()
             self.last_scan = time.monotonic()
-        for a in rows:
-            path = self.find_in_library(a["artist_name"], a["title"], a.get("local_name"))
-            if path:
-                self.db.update_album(a["id"], status="have", status_detail="Already in your library", path=path)
-                continue
-            if a["tracks"] is None:
-                try:
-                    count, titles = self.mb.tracklist(a["mbid"])
-                    self.db.update_album(a["id"], track_count=count, tracks=json.dumps(titles))
-                    a["track_count"], a["tracks"] = count, json.dumps(titles)
-                except Exception as e:
-                    self.db.event(f"Couldn't fetch tracklist for {a['title']}: {e}", "warn", album_id=a["id"])
-            queries = search_queries(a["artist_name"], a["title"])
-            qi = a["query_index"] or 0
-            if qi >= len(queries):
-                qi = 0
-            self.last_search_start = time.monotonic()
-            try:
-                sid = sl.start_search(queries[qi], self.settings.int("search_timeout"))
-            except SlskdError as e:
-                msg = str(e)
-                if "HTTP 400" in msg:
-                    msg = "slskd rejected the search (HTTP 400) — usually it isn't logged in to Soulseek"
-                self._search_failed(a, msg)
+        a = rows[0]
+        path = self.find_in_library(a["artist_name"], a["title"], a.get("local_name"))
+        if path:
+            self.db.update_album(a["id"], {"status": a["status"]}, status="have",
+                                 status_detail="Already in your library", path=path)
+            self._search_wake.set()  # no search used up: look at the next album straight away
+            return
+        queries = search_queries(a["artist_name"], a["title"])
+        qi = a["query_index"] or 0
+        if qi >= len(queries):
+            qi = 0
+        if qi == 0 and len(queries) > 1 and not a["attempts"] and self._name_blocked(a["artist_id"]):
+            qi = self._first_without_artist(queries, a["artist_name"])
+        if self._search_thread and not self.check_slskd()["ok"]:
+            return  # the last check can be a few seconds old; searches sent while logged out just fail
+        self.last_search_start = time.monotonic()
+        self._recent.append(time.time())
+        self.db.x("INSERT INTO search_log (ts) VALUES (?)", (self._recent[-1],))
+        limit = max(self.settings.int("search_timeout"), 5)
+        try:
+            # slskd ends a search this long after the last reply; _poll_searches ends it sooner.
+            sid = sl.start_search(queries[qi], min(limit, max(10, limit // 3)))
+        except SlskdError as e:
+            if e.status == 429:  # "only one concurrent operation": slskd was busy for a moment
+                self.search_state = "spacing"
                 return
-            self.search_failures = 0
-            self.db.update_album(a["id"], status="searching", search_id=sid, search_started=now_iso(),
-                                 query_index=qi, candidates=None, candidate_index=0, next_retry=None,
-                                 status_detail=f'Searching Soulseek for "{queries[qi]}"')
+            msg = str(e)
+            if e.status in (400, 409):
+                msg = (f"slskd rejected the search (HTTP {e.status}) — usually it isn't logged in to Soulseek")
+            self._search_failed(a, msg)
+            return
+        self.search_failures = 0
+        if not self.db.update_album(
+                a["id"], {"status": a["status"]}, status="searching", search_id=sid, search_started=now_iso(),
+                query_index=qi, candidates=None, candidate_index=0, next_retry=None,
+                status_detail=f'Searching Soulseek for "{queries[qi]}"'):
+            sl.delete_search(sid)  # skipped or removed while the search was being sent
+            return
+        self._watch[sid] = {"active": None, "seen": time.monotonic(), "n": 0, "changed": time.monotonic(),
+                            "asked": True}
+        if a["tracks"] is None:
+            self._fetch_tracks(a)  # meanwhile: it's only needed once results are in
+
+    def _name_blocked(self, artist_id):
+        """True when searches naming this artist get nothing while searches without the
+        name do: Soulseek drops results that mention some artists."""
+        blocked = 0
+        for r in self.db.q("SELECT search_notes FROM albums WHERE artist_id = ? AND search_notes IS NOT NULL "
+                           "ORDER BY updated_at DESC LIMIT 12", (artist_id,)):
+            notes = _loads(r["search_notes"], [])
+            if not notes or notes[0].get("i", 0) != 0:
+                continue
+            if notes[0].get("users"):
+                return False
+            blocked += any(n.get("users") for n in notes[1:])
+        return blocked >= 2
+
+    @staticmethod
+    def _first_without_artist(queries, artist):
+        name = search_queries(artist, "")[0].lower()
+        return next((i for i, q in enumerate(queries) if name not in q.lower() and "*" not in q), 0)
+
+    def _fetch_tracks(self, a):
+        """Get the tracklist from MusicBrainz in the background."""
+        if a["id"] in self._tracks:
+            return
+        self._tracks.add(a["id"])
+        self._tracks_jobs.put((a["id"], a["mbid"], a["title"]))
+        if not self._tracks_thread:
+            self._tracks_thread = threading.Thread(target=self._tracks_loop, daemon=True, name="tracklists")
+            self._tracks_thread.start()
+
+    def _tracks_loop(self):
+        while True:
+            album_id, mbid, title = self._tracks_jobs.get()
+            try:
+                count, titles = self.mb.tracklist(mbid)
+                self.db.update_album(album_id, track_count=count, tracks=json.dumps(titles))
+            except Exception as e:
+                self.db.event(f"Couldn't fetch tracklist for {title}: {e}", "warn", album_id=album_id)
+            finally:
+                self._tracks.discard(album_id)
+                self._search_wake.set()
 
     def _search_failed(self, a, reason):
-        """A search couldn't run (not a 'no results'). Retry this album later and pause
-        all new searches for a while, doubling the pause on repeated failures."""
+        """A search couldn't run (not a 'no results'). Retry this album later and pause all
+        new searches: briefly at first, then longer and longer while it keeps failing."""
         self.search_failures += 1
-        pause = min(5 * 2 ** (self.search_failures - 1), 30)
+        pause = (0.5, 1, 3, 5, 10, 20, 30)[min(self.search_failures, 7) - 1]
         self.search_pause_until = time.monotonic() + pause * 60
-        retry = (_utcnow() + timedelta(minutes=max(15, pause))).replace(microsecond=0).isoformat()
+        # Twice as long for this album, so one bad album can't keep holding up the others.
+        retry_min = max(2, pause * 2)
+        retry = (_utcnow() + timedelta(minutes=retry_min)).replace(microsecond=0).isoformat()
         self.db.update_album(a["id"], status="wanted", search_id=None, next_retry=retry,
-                             status_detail=f"{reason} — will retry in {max(15, pause)} min")
+                             status_detail=f"{reason} — will retry in {retry_min:g} min")
         self.db.event(f"Search for {a['artist_name']} – {a['title']} failed ({reason}). "
-                      f"Pausing new searches for {pause} min.", "warn", album_id=a["id"], artist_id=a["artist_id"])
+                      f"Pausing new searches for {'30 seconds' if pause < 1 else f'{pause} min'}.",
+                      "warn", album_id=a["id"], artist_id=a["artist_id"])
 
     def _poll_searches(self, sl):
-        timeout = self.settings.int("search_timeout")
-        for a in self.db.q(
-                "SELECT al.*, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
-                "WHERE al.status = 'searching'"):
-            st = sl.search_state(a["search_id"]) if a["search_id"] else None
-            if st is None:
-                retry = (_utcnow() + timedelta(minutes=2)).replace(microsecond=0).isoformat()
-                self.db.update_album(a["id"], status="wanted", search_id=None, next_retry=retry,
-                                     status_detail="Search disappeared from slskd; retrying in 2 min")
-                continue
-            started = parse_iso(a["search_started"]) or _utcnow()
-            elapsed = (_utcnow() - started).total_seconds()
-            done = st.get("isComplete") or str(st.get("state", "")).startswith("Completed") or elapsed > timeout + 90
-            if not done:
-                self.db.update_album(a["id"], status_detail=(
-                    f"Searching… {st.get('responseCount', 0)} user{'' if st.get('responseCount') == 1 else 's'} responded"))
-                continue
-            state = str(st.get("state", ""))
-            if "Errored" in state and not st.get("responseCount"):
-                sl.delete_search(a["search_id"])
-                self._search_failed(a, f"search errored in slskd ({state.replace('Completed, ', '')})")
-                continue
-            responses = sl.search_responses(a["search_id"])
-            sl.delete_search(a["search_id"])
-            tried = _loads(a["tried_users"], [])
-            stats = {}
-            cands = rank_candidates(
-                responses, a["artist_name"], a["title"],
-                track_count=a["track_count"], track_titles=_loads(a["tracks"], []),
-                preferred_formats=self.settings.list("preferred_formats"),
-                min_bitrate=self.settings.int("min_bitrate"),
-                primary_type=a["primary_type"], exclude_users=tried, stats=stats)
-            queries = search_queries(a["artist_name"], a["title"])
-            qi = a["query_index"] or 0
-            notes = _loads(a.get("search_notes"), []) if qi else []
-            notes.append({"q": queries[qi] if qi < len(queries) else "", "users": len(responses),
-                          "folders": stats.get("folders", 0), "why": explain(stats)})
-            self.db.update_album(a["id"], search_notes=json.dumps(notes[-5:]))
-            if cands:
-                best = cands[0]
-                self.db.update_album(a["id"], status="queued", search_id=None, candidates=json.dumps(cands),
-                                     candidate_index=0,
-                                     status_detail=f"{len(cands)} source(s) found — best: {best['format'].upper()} "
-                                                   f"from {best['username']}")
-                continue
-            qi += 1
-            if qi < len(queries):
-                self.db.update_album(a["id"], status="wanted", search_id=None, query_index=qi,
-                                     status_detail=f'Nothing usable for "{notes[-1]["q"]}"; trying "{queries[qi]}"')
-            else:
-                self._not_found(a, "No suitable source. " + "; ".join(_note(n) for n in notes))
+        rows = self.db.q(
+            "SELECT al.*, ar.name AS artist_name FROM albums al JOIN artists ar ON ar.id = al.artist_id "
+            "WHERE al.status = 'searching'")
+        for sid in set(self._watch) - {a["search_id"] for a in rows}:
+            self._watch.pop(sid, None)  # skipped, reset or removed
+        failed = None
+        for a in rows:
+            try:
+                self._poll_search(sl, a)
+            except SlskdError as e:  # one search's trouble mustn't hold up the others
+                failed = e
+        if failed and len(rows) == 1:
+            raise failed
 
-    def _not_found(self, a, reason):
+    def _poll_search(self, sl, a):
+        sid = a["search_id"]
+        mine = {"status": "searching", "search_id": sid}  # don't overwrite a skip or a new search
+        st = sl.search_state(sid) if sid else None
+        if st is None:
+            self._watch.pop(sid, None)
+            retry = (_utcnow() + timedelta(seconds=15)).replace(microsecond=0).isoformat()
+            self.db.update_album(a["id"], mine, status="wanted", search_id=None, next_retry=retry,
+                                 status_detail="Search disappeared from slskd; trying again")
+            return
+        mono = time.monotonic()
+        state, n = str(st.get("state") or ""), int(st.get("responseCount") or 0)
+        w = self._watch.setdefault(sid, {"active": None, "seen": mono, "n": 0, "changed": mono})
+        if n != w["n"]:
+            w["n"], w["changed"] = n, mono
+        done = st.get("isComplete") or state.startswith("Completed")
+        if not done and w["active"] is None:
+            if ("Queued" in state or state in ("None", "Requested")) and mono - w["seen"] < 600:
+                # slskd runs two searches at a time; this one's turn hasn't come yet
+                self.db.update_album(a["id"], mine, status_detail="Waiting for slskd to run this search")
+                return
+            w["active"] = w["changed"] = mono
+        if not done:
+            queries = search_queries(a["artist_name"], a["title"])
+            query = queries[min(a["query_index"] or 0, len(queries) - 1)]
+            if "stopping" in w:
+                gave_up = mono - w["stopping"] > 15  # slskd restarted, or never got the message
+            else:
+                gave_up = False
+                if self._heard_enough(w, mono, a, query):
+                    if sl.can_stop() and sl.stop_search(sid):
+                        w["stopping"] = mono
+                        self._search_wake.set()
+                    elif mono - w["active"] > self.settings.int("search_timeout") + 90:
+                        gave_up = True
+            if not gave_up:
+                self.db.update_album(a["id"], mine, status_detail=(
+                    f'Searching for "{query}" · {n} user{"" if n == 1 else "s"} replied'))
+                return
+        if "Errored" in state and not n:
+            sl.delete_search(sid)
+            self._watch.pop(sid, None)
+            self._search_failed(a, f"search errored in slskd ({state.replace('Completed, ', '')})")
+            return
+        # A finished search can wait a moment for the tracklist it's checked against.
+        if a["tracks"] is None and mono - w.setdefault("done", mono) < TRACKS_WAIT:
+            if a["id"] not in self._tracks and not w.get("asked"):
+                w["asked"] = True  # Crate restarted mid-search
+                self._fetch_tracks(a)
+            if a["id"] in self._tracks:
+                return
+            a = self.album(a["id"]) or a
+        responses = sl.search_responses(sid)
+        if n and not responses and "stopping" in w and "Cancelled" in state:
+            # This slskd version drops the results of a stopped search: don't stop them any more.
+            sl.stop_loses_results()
+            sl.delete_search(sid)
+            self._watch.pop(sid, None)
+            self.db.update_album(a["id"], mine, status="wanted", search_id=None, status_detail="Searching again")
+            return
+        sl.delete_search(sid)
+        self._watch.pop(sid, None)
+        self._use_results(a, mine, responses)
+
+    def _heard_enough(self, w, mono, a, query):
+        """Is it worth waiting for more replies? Most arrive within a few seconds."""
+        running, quiet = mono - w["active"], mono - w["changed"]
+        if running >= max(self.settings.int("search_timeout"), 5):
+            return True
+        if a["attempts"]:  # nothing usable last time: listen for as long as allowed
+            return False
+        # A title-only search ("Bad") also finds other records, so more replies aren't enough.
+        named = query == search_queries(a["artist_name"], a["title"])[0] or "*" in query
+        if named and w["n"] >= PLENTY and running >= 3:
+            return True
+        return w["n"] > 0 and running >= 8 and quiet >= QUIET
+
+    def _use_results(self, a, mine, responses):
+        """Pick sources from a finished search, or move on to the next wording."""
+        stats = {}
+        cands = rank_candidates(
+            responses, a["artist_name"], a["title"],
+            track_count=a["track_count"], track_titles=_loads(a["tracks"], []),
+            preferred_formats=self.settings.list("preferred_formats"),
+            min_bitrate=self.settings.int("min_bitrate"),
+            primary_type=a["primary_type"], exclude_users=_loads(a["tried_users"], []), stats=stats)
+        queries = search_queries(a["artist_name"], a["title"])
+        qi = a["query_index"] or 0
+        notes = [x for x in _loads(a.get("search_notes"), []) if x.get("i", 0) < qi]
+        notes.append({"i": qi, "q": queries[qi] if qi < len(queries) else "", "users": len(responses),
+                      "folders": stats.get("folders", 0), "why": explain(stats)})
+        if cands:
+            best = cands[0]
+            if self.db.update_album(a["id"], mine, status="queued", search_id=None, candidates=json.dumps(cands),
+                                    candidate_index=0, search_notes=json.dumps(notes), priority=0,
+                                    status_detail=f"{len(cands)} source(s) found — best: {best['format'].upper()} "
+                                                  f"from {best['username']}"):
+                self._transfer_wake.set()  # start downloading right away
+            return
+        self.db.update_album(a["id"], mine, search_notes=json.dumps(notes))
+        qi += 1
+        if qi < len(queries):
+            self.db.update_album(a["id"], mine, status="wanted", search_id=None, query_index=qi,
+                                 status_detail=f'Nothing usable for "{notes[-1]["q"]}"; trying "{queries[qi]}"')
+        else:
+            self._not_found(a, "No suitable source. " + "; ".join(_note(x) for x in notes), mine)
+
+    def _not_found(self, a, reason, only_if=None):
         attempts = (a["attempts"] or 0) + 1
         hours = max(self.settings.int("retry_hours"), 1) * min(attempts, 7)
         retry = (_utcnow() + timedelta(hours=hours)).replace(microsecond=0).isoformat()
-        self.db.update_album(a["id"], status="not_found", search_id=None, query_index=0, attempts=attempts,
-                             next_retry=retry, tried_users="[]", candidates=None,
-                             dl_username=None, dl_files=None,
-                             status_detail=reason)
+        if not self.db.update_album(
+                a["id"], only_if, status="not_found", search_id=None, query_index=0, attempts=attempts,
+                next_retry=retry, tried_users="[]", candidates=None, priority=0,
+                dl_username=None, dl_files=None, status_detail=reason):
+            return
         self.db.event(f"{a['artist_name']} – {a['title']}: {reason[:1].lower() + reason[1:]} — retrying in {hours}h",
                       "warn", album_id=a["id"], artist_id=a["artist_id"])
 
@@ -758,16 +999,22 @@ class App:
                 tried.add(c["username"])
                 idx += 1
                 continue
-            self.db.update_album(
-                a["id"], status="downloading", candidate_index=idx, tried_users=json.dumps(sorted(tried)),
+            started = self.db.update_album(
+                a["id"], {"status": "queued"}, status="downloading", candidate_index=idx, tried_users=json.dumps(sorted(tried)),
                 dl_username=c["username"], dl_directory=c["directory"], dl_files=json.dumps(c["files"]),
                 dl_started=now_iso(), dl_last_change=now_iso(), dl_bytes=0, dl_size=c["size"], dl_retries=0,
                 status_detail=f"Queued {c['track_files']} {c['format'].upper()} files from {c['username']}")
+            if not started:  # skipped while it was being queued
+                names = {f["filename"] for f in c["files"]}
+                for t in sl.user_downloads(c["username"]):
+                    if t.get("filename") in names:
+                        sl.cancel_download(c["username"], t["id"])
+                return False
             self.db.event(
                 f"Downloading {a['artist_name']} – {a['title']} ({c['format'].upper()}, {c['track_files']} tracks) "
                 f"from {c['username']}", album_id=a["id"], artist_id=a["artist_id"])
             return True
-        self._not_found(a, "Every source found failed or was unavailable")
+        self._not_found(a, "Every source found failed or was unavailable", {"status": "queued"})
         return False
 
     def _poll_downloads(self, sl):

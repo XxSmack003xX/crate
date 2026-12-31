@@ -147,7 +147,8 @@ app._start_searches(sl)
 check(app.searches_paused() and sl.log == [], "paused: no new searches")
 app.pause_searches(False, "admin")
 app._start_searches(sl)
-check(not app.searches_paused() and sl.log == ["Michael Jackson Off the Wall"], f"resumed: searching again ({sl.log})")
+check(not app.searches_paused() and sl.log == ["Off the Wall"],
+      f"resumed: searching again, without the name that found nothing for two other albums ({sl.log})")
 check(app.album(otw)["status"] == "searching", "album is searching")
 sid = app.album(otw)["search_id"]
 app.search_pause_until = time.monotonic() + 600  # as if slskd had rejected a search

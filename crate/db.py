@@ -3,6 +3,7 @@
 One shared connection guarded by a re-entrant lock; good enough for a
 single-user self-hosted app with a handful of threads.
 """
+import contextlib
 import json
 import os
 import re
@@ -61,6 +62,8 @@ CREATE TABLE IF NOT EXISTS albums (
 );
 CREATE INDEX IF NOT EXISTS idx_albums_status ON albums(status);
 CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist_id);
+-- When Crate started each recent Soulseek search, so the rate limit survives restarts.
+CREATE TABLE IF NOT EXISTS search_log (ts REAL);
 -- Similar artists per followed artist (ListenBrainz / Last.fm), for recommendations.
 CREATE TABLE IF NOT EXISTS similar (
     artist_mbid TEXT PRIMARY KEY,
@@ -144,6 +147,11 @@ DEFAULTS = {
     "mb_url": "https://musicbrainz.org/ws/2",
 }
 
+# Album columns that only say how a search or download is getting on. Changing just
+# these doesn't affect the artist grid or the Missing page, so it doesn't make them
+# recompute (see DB.update_album).
+LIVE_FIELDS = {"status_detail", "dl_bytes", "dl_last_change", "search_notes", "search_started"}
+
 SECRET_KEYS = {"slskd_api_key", "lastfm_api_key"}
 _WRITE_RE = re.compile(r"^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+(\w+)", re.I)
 
@@ -167,10 +175,17 @@ class DB:
         os.makedirs(d, exist_ok=True)
         self.lock = threading.RLock()
         self.versions = {}
+        self._settings = (None, None)  # (version, values)
+        self._events = 0
         self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         with self.lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
+            # Safe with WAL (a power cut can lose the last moment, never corrupt), and it
+            # avoids a disk flush on every small write, which is slow on NAS drives.
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("PRAGMA temp_store=MEMORY")
+            self.conn.execute("PRAGMA cache_size=-16000")
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(SCHEMA)
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(artists)")}
@@ -196,6 +211,8 @@ class DB:
                 self.conn.execute("ALTER TABLE albums ADD COLUMN requested_at TEXT")
             if "search_notes" not in acols:  # 1.4.3: what each search found, for "not found" details
                 self.conn.execute("ALTER TABLE albums ADD COLUMN search_notes TEXT")
+            if "priority" not in acols:  # 1.6: "Search now" goes to the front of the queue
+                self.conn.execute("ALTER TABLE albums ADD COLUMN priority INTEGER DEFAULT 0")
             if "skip_reason" not in acols:  # 1.4: why it's skipped: type | before_follow | user
                 self.conn.execute("ALTER TABLE albums ADD COLUMN skip_reason TEXT")
                 self.conn.execute("UPDATE albums SET skip_reason = 'type' WHERE status = 'skipped' "
@@ -219,11 +236,26 @@ class DB:
         rows = self.q(sql, args)
         return rows[0] if rows else None
 
+    @contextlib.contextmanager
+    def tx(self):
+        """Group many writes into one transaction (much faster than one each)."""
+        with self.lock:
+            if self.conn.in_transaction:  # nested: the outer one commits
+                yield
+                return
+            self.conn.execute("BEGIN")
+            try:
+                yield
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            self.conn.execute("COMMIT")
+
     def x(self, sql, args=()):
         with self.lock:
             cur = self.conn.execute(sql, args)
             m = _WRITE_RE.match(sql)
-            if m:
+            if m and cur.rowcount:  # an UPDATE that matched nothing changed nothing
                 t = m.group(1).lower()
                 self.versions[t] = self.versions.get(t, 0) + 1
             return cur.lastrowid
@@ -232,29 +264,54 @@ class DB:
         """Changes whenever any of these tables is written (for HTTP ETags)."""
         return "-".join(str(self.versions.get(t, 0)) for t in tables)
 
-    def update_album(self, album_id, **fields):
-        fields["updated_at"] = now_iso()
-        cols = ", ".join(f"{k} = ?" for k in fields)
-        vals = [json.dumps(v) if isinstance(v, (list, dict)) else v for v in fields.values()]
-        self.x(f"UPDATE albums SET {cols} WHERE id = ?", (*vals, album_id))
+    def update_album(self, album_id, only_if=None, **fields):
+        """Update an album; returns False if nothing was written.
+
+        only_if: column values it must still have, e.g. {"status": "searching"}, so a
+        background step can't overwrite what someone did in the meantime (skipped it,
+        asked for another search…)."""
+        live = set(fields) <= LIVE_FIELDS
+        vals = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in fields.items()}
+        where, args = "id = ?", [album_id]
+        for k, v in (only_if or {}).items():
+            where += f" AND {k} IS ?"
+            args.append(v)
+        if live:  # called every second or so while searching: skip the write if nothing changed
+            where += " AND (" + " OR ".join(f"{k} IS NOT ?" for k in vals) + ")"
+            args.extend(vals.values())
+        else:
+            vals["updated_at"] = now_iso()
+        cols = ", ".join(f"{k} = ?" for k in vals)
+        with self.lock:
+            n = self.conn.execute(f"UPDATE albums SET {cols} WHERE {where}", (*vals.values(), *args)).rowcount
+            if n:
+                t = "albums_live" if live else "albums"
+                self.versions[t] = self.versions.get(t, 0) + 1
+        return bool(n)
 
     def event(self, message, level="info", artist_id=None, album_id=None, username=None):
         self.x(
             "INSERT INTO events (ts, level, artist_id, album_id, message, username) VALUES (?,?,?,?,?,?)",
             (now_iso(), level, artist_id, album_id, message, username),
         )
-        # keep the log bounded
-        self.x("DELETE FROM events WHERE id < (SELECT MAX(id) - 5000 FROM events)")
+        self._events += 1
+        if self._events % 100 == 1:  # keep the log bounded
+            self.x("DELETE FROM events WHERE id < (SELECT MAX(id) - 5000 FROM events)")
         print(f"[{level}] {message}", flush=True)
 
     # ---- settings --------------------------------------------------------
     def settings(self):
+        """All settings, cached until one is saved. Treat the result as read-only."""
+        ver = self.versions.get("settings", 0)
+        if self._settings[0] == ver:
+            return self._settings[1]
         out = {}
         for k, v in DEFAULTS.items():
             out[k] = os.environ.get("CRATE_" + k.upper(), v)
         for row in self.q("SELECT key, value FROM settings"):
             if row["key"] in DEFAULTS:
                 out[row["key"]] = row["value"]
+        self._settings = (ver, out)
         return out
 
     def save_settings(self, values):
@@ -275,7 +332,7 @@ class Settings:
         self.db = db
 
     def raw(self):
-        return self.db.settings()
+        return dict(self.db.settings())
 
     def __getattr__(self, name):
         return self.db.settings()[name]
