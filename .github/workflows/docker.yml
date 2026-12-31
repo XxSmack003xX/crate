@@ -4,6 +4,12 @@
 #   push to main      → :latest, :main, :sha-<short>
 #   release v1.2.3    → :1.2.3, :1.2, :1, :latest
 #
+# Automatic releases: a push to main also publishes a GitHub release when
+#   * __version__ in crate/__init__.py has no release yet, and
+#   * release-notes/<version>.md exists (its text becomes the release notes).
+# The release is created last, once the tests pass and the image can be pulled.
+# To raise the version without releasing, leave the notes file out.
+#
 # Users update with:  docker compose pull && docker compose up -d
 name: Docker image
 
@@ -47,8 +53,40 @@ jobs:
           python tests/test_recs.py
           python tests/test_engine.py
 
+  # Does this push contain a version that should be released?
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      minor: ${{ steps.v.outputs.minor }}
+      major: ${{ steps.v.outputs.major }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^__version__ = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' crate/__init__.py)
+          [ -n "$v" ] || { echo "::error::No x.y.z version in crate/__init__.py"; exit 1; }
+          release=false
+          if [ "$GITHUB_EVENT_NAME" != push ] || [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "Not a push to main: nothing to release"
+          elif [ ! -s "release-notes/$v.md" ]; then
+            echo "No release-notes/$v.md: not releasing $v"
+          else
+            released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+            if grep -qxF "v$v" <<< "$released"; then
+              echo "v$v is already released"
+            else
+              release=true
+              echo "::notice::Releasing v$v"
+            fi
+          fi
+          { echo "version=$v"; echo "minor=${v%.*}"; echo "major=${v%%.*}"; echo "release=$release"; } >> "$GITHUB_OUTPUT"
+
   image:
-    needs: test
+    needs: [test, version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,6 +115,9 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
+            type=raw,value=${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=raw,value=${{ needs.version.outputs.minor }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=raw,value=${{ needs.version.outputs.major }},enable=${{ needs.version.outputs.release == 'true' }}
           labels: |
             org.opencontainers.image.title=Crate
             org.opencontainers.image.description=Follow music artists and download their discographies through slskd
@@ -90,3 +131,19 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    needs: [version, image]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Crate $VERSION" \
+            --notes-file "release-notes/$VERSION.md" --latest

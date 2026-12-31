@@ -613,6 +613,10 @@ for t in tests/test_*.py; do python3 "$t" || break; done
 
 No network or real slskd is needed. The tests run against fake services.
 
+### Releasing a new version
+
+Raise `__version__` in `crate/__init__.py`, add `release-notes/<version>.md`, and push both to `main`. Once the tests pass and the Docker image is built, GitHub creates the `v<version>` tag and release from those notes, and **Settings → Updates** starts offering it. Without a notes file, nothing is released.
+
 ## License
 
 [MIT](LICENSE)
